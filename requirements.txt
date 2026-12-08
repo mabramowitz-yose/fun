@@ -1,0 +1,8 @@
+geopandas
+pandas
+requests
+networkx
+osmnx
+pygris
+shapely
+scipy

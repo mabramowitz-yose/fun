@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Where are Denver's playgrounds?</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.css">
+<link href="https://fonts.googleapis.com/css2?family=Fredoka:wght@500;600&display=swap" rel="stylesheet">
+<style>
+:root{--ink:#1b2a41;--muted:#5b6b82;--panel:#ffffff;--line:#d8e0ea;--sun:#ffc233}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{font:15px/1.45 system-ui,sans-serif;color:var(--ink)}
+#map{position:absolute;inset:0;background:#e6edf5}
+.panel{position:absolute;z-index:1000;top:12px;left:12px;width:min(340px,calc(100% - 24px));background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:16px;max-height:calc(100% - 24px);overflow:auto}
+h1{font:600 24px/1.15 Fredoka,system-ui,sans-serif;margin:0 0 6px}
+.sub{margin:0 0 12px;color:var(--muted)}
+.seg{display:grid;gap:6px;margin-bottom:12px}
+.seg button{font:inherit;text-align:left;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:#fff;color:var(--ink);cursor:pointer}
+.seg button[aria-pressed=true]{background:var(--ink);color:#fff;border-color:var(--ink)}
+button:focus-visible,input:focus-visible{outline:3px solid var(--sun);outline-offset:2px}
+.legend{display:flex;height:10px;border-radius:5px;overflow:hidden;margin:4px 0}
+.legend i{flex:1}
+.range{display:flex;justify-content:space-between;color:var(--muted);font-size:13px}
+label.dots{display:flex;gap:8px;align-items:center;margin:12px 0}
+#info{border-top:1px solid var(--line);padding-top:12px;margin-top:4px}
+#info h2{font:600 18px Fredoka,system-ui,sans-serif;margin:0 0 6px}
+#info dl{margin:0;display:grid;grid-template-columns:1fr auto;gap:2px 12px}
+#info dd{margin:0;text-align:right;font-variant-numeric:tabular-nums}
+.note{color:var(--muted);font-size:13px;margin:10px 0 0}
+#err{color:#a12a1f}
+.head{display:flex;justify-content:space-between;align-items:flex-start;gap:8px}
+.toggle{display:none;font:inherit;font-size:13px;padding:4px 10px;border:1px solid var(--line);border-radius:8px;background:#fff;color:var(--ink);cursor:pointer;flex:none}
+.ticks{display:flex;justify-content:space-between;color:var(--muted);font-size:12px;font-variant-numeric:tabular-nums}
+.credits{border-top:1px solid var(--line);padding-top:8px;margin-top:12px}
+.credits a{color:inherit}
+/* Phones: dock the panel at the bottom so the map stays visible, and let it collapse. */
+@media (max-width:640px){
+  .panel{top:auto;bottom:26px;left:8px;width:calc(100% - 16px);max-height:45%;padding:12px}  /* clears the map credit line */
+  h1{font-size:19px}
+  .sub{margin-bottom:8px}
+  .toggle{display:block}
+  .panel.collapsed>*:not(.head){display:none}
+  .panel.collapsed h1{margin:0}
+}
+</style>
+</head>
+<body>
+<div id="map" aria-label="Map of Denver neighborhoods shaded by playground access"></div>
+<section class="panel" id="panel">
+  <div class="head"><h1>Where are Denver's playgrounds?</h1>
+    <button class="toggle" id="toggle" aria-expanded="true" aria-controls="panel">Hide</button></div>
+  <p class="sub">Three ways to measure playground access by neighborhood. They rank places differently.</p>
+  <div class="seg" id="seg"></div>
+  <div class="legend" id="legend"></div>
+  <div class="ticks" id="ticks"></div>
+  <p class="note">Each color is about a fifth of the neighborhoods; numbers mark where each color starts.</p>
+  <p class="note" id="gray" hidden>Gray: fewer than 200 kids under 10, too few to rate fairly.</p>
+  <label class="dots"><input type="checkbox" id="dots"> Show playground locations</label>
+  <div id="info"><p class="sub">Select a neighborhood.</p></div>
+  <p class="note">Parks department playgrounds only. School playgrounds are not included. Kid counts are estimates from census tracts.</p>
+  <p id="err" role="alert"></p>
+  <p class="note credits">Data: <a href="https://opendata.denvergov.org/">Denver Open Data</a> (playgrounds, neighborhoods);
+    U.S. Census Bureau, American Community Survey 2019–2023 and 2020 Census (kids under 10);
+    <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors (streets, base map).<span id="built"></span></p>
+</section>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.js"></script>
+<script>
+const METRICS = {
+  per_sq_mi:   {label: "Playgrounds per square mile", dec: 1},
+  per10k_kids: {label: "Playgrounds per 10,000 kids under 10", dec: 1},
+  walk_share:  {label: "Street corners within a half-mile walk of a playground", dec: 0, unit: "%"}
+};
+const COLORS = ["#fff3c4", "#ffd966", "#7fc8a9", "#2f9e8f", "#14606b"];
+let current = "per_sq_mi", breaks = [], layer, dots, data;
+
+// Zoom buttons go top right; top left is under the panel.
+const map = L.map("map", {zoomControl: false}).setView([39.7392, -104.9903], 11);
+L.control.zoom({position: "topright"}).addTo(map);
+// OpenStreetMap's standard tiles need no API key. Faded so the shading stands out.
+L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+  {attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+   maxZoom: 19, opacity: 0.5}).addTo(map);
+
+const ok = v => v != null && !isNaN(v);
+const MIN_KIDS = 200;  // matches MIN_KIDS in pipeline/build.py
+const missing = (p, m) => m === "per10k_kids" && p.kids < MIN_KIDS ? "not rated, under 200 kids" : "no data";
+const fmt = (v, m, p) => ok(v) ? v.toFixed(METRICS[m].dec) + (METRICS[m].unit || "") : missing(p, m);
+const values = () => data.features.map(f => f.properties[current]).filter(ok).sort((a, b) => a - b);
+function color(v) {
+  if (!ok(v)) return "#cfd6de";
+  return COLORS[breaks.filter(b => v >= b).length];
+}
+function rank(f) {
+  const v = values().reverse();
+  return (v.indexOf(f.properties[current]) + 1) + " of " + v.length;
+}
+function show(f) {
+  const p = f.properties;
+  setCollapsed(false);
+  document.getElementById("info").innerHTML =
+    `<h2>${p.name}</h2><dl>
+     <dt>Playgrounds</dt><dd>${p.playgrounds}</dd>
+     <dt>Per square mile</dt><dd>${fmt(p.per_sq_mi, "per_sq_mi", p)}</dd>
+     <dt>Per 10,000 kids under 10</dt><dd>${fmt(p.per10k_kids, "per10k_kids", p)}</dd>
+     <dt>Within a half-mile walk</dt><dd>${fmt(p.walk_share, "walk_share", p)}</dd>
+     <dt>Kids under 10 (estimate)</dt><dd>${Math.round(p.kids).toLocaleString()}</dd>
+     <dt>Rank on selected measure</dt><dd>${ok(p[current]) ? rank(f) : missing(p, current)}</dd></dl>`;
+}
+function draw() {
+  const v = values();
+  breaks = [1, 2, 3, 4].map(i => v[Math.floor(i * v.length / 5)]);
+  if (layer) layer.remove();
+  layer = L.geoJSON(data, {
+    style: f => ({fillColor: color(f.properties[current]), fillOpacity: .85, color: "#fff", weight: 1}),
+    onEachFeature: (f, l) => { l.on("click", () => show(f)); l.bindTooltip(f.properties.name, {sticky: true}); }
+  }).addTo(map);
+  if (map.hasLayer(dots)) dots.bringToFront();
+  document.getElementById("legend").innerHTML = COLORS.map(c => `<i style="background:${c}"></i>`).join("");
+  const tick = x => x.toFixed(METRICS[current].dec) + (METRICS[current].unit || "");
+  document.getElementById("ticks").innerHTML = [v[0], ...breaks, v[v.length - 1]].map(x => `<span>${tick(x)}</span>`).join("");
+  document.getElementById("gray").hidden = current !== "per10k_kids";
+  document.querySelectorAll("#seg button").forEach(b => b.setAttribute("aria-pressed", b.dataset.m === current));
+}
+function setCollapsed(c) {
+  document.getElementById("panel").classList.toggle("collapsed", c);
+  const t = document.getElementById("toggle");
+  t.textContent = c ? "Show" : "Hide"; t.setAttribute("aria-expanded", !c);
+}
+document.getElementById("toggle").onclick = () =>
+  setCollapsed(!document.getElementById("panel").classList.contains("collapsed"));
+fetch("meta.json").then(r => r.ok ? r.json() : null).then(m => {
+  if (m && m.built) document.getElementById("built").textContent = " Data pulled " + m.built + ".";
+}).catch(() => {});
+Object.entries(METRICS).forEach(([k, m]) => {
+  const b = document.createElement("button");
+  b.textContent = m.label; b.dataset.m = k;
+  b.onclick = () => { current = k; draw(); };
+  document.getElementById("seg").appendChild(b);
+});
+Promise.all([fetch("data.geojson"), fetch("playgrounds.geojson")])
+  .then(rs => { if (!rs.every(r => r.ok)) throw new Error("missing"); return Promise.all(rs.map(r => r.json())); })
+  .then(([d, p]) => {
+    data = d;
+    dots = L.geoJSON(p, {pointToLayer: (f, ll) => L.circleMarker(ll, {radius: 4, color: "#1b2a41", weight: 1, fillColor: "#ffc233", fillOpacity: 1})});
+    document.getElementById("dots").onchange = e => { e.target.checked ? dots.addTo(map) : dots.remove(); };
+    draw();
+    // First view: fit Denver into the part of the map the panel doesn't cover.
+    const pn = document.getElementById("panel"), phone = innerWidth <= 640;
+    map.fitBounds(layer.getBounds(), phone
+      ? {paddingTopLeft: [8, 8], paddingBottomRight: [8, pn.offsetHeight + 34]}
+      : {paddingTopLeft: [pn.offsetWidth + 24, 12], paddingBottomRight: [12, 12]});
+  })
+  .catch(() => {
+    document.getElementById("err").textContent = location.protocol === "file:"
+      ? "This page was opened as a file, so it can't load its data. Start a local server in the docs folder (python -m http.server 8000) and open http://localhost:8000."
+      : "Data files not found. Run python pipeline/build.py, then serve the docs folder.";
+  });
+</script>
+</body>
+</html>
